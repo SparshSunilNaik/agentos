@@ -1,0 +1,365 @@
+# TEMPORARY validation workflow for rivet-dev/agentos#2197.
+# Lives only on the fork branch `validation/2197-linux`; never part of the upstream PR.
+# Mirrors the upstream ci.yml jobs that external PRs run on GitHub-hosted runners
+# (`ubuntu-latest`, Node 24, Rust 1.98.1, reviewed V8 archive) and adds a
+# baseline-vs-patched comparison for the regression tests.
+name: validate-2197
+
+on:
+  push:
+    branches: [validation/2197-linux]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-2197
+  cancel-in-progress: true
+
+env:
+  FORCE_COLOR: '0'
+  NO_COLOR: '1'
+  UPSTREAM_SHA: 181205c73e9a8bd6bc6a5fc0657579861578d3b4
+  PREVIEW_PKG: '@rivet-dev/agentos@0.0.0-preview-main-0d6e4079e36703eb.g181205c73e9a8bd6bc6a5fc0657579861578d3b4'
+
+jobs:
+  checks:
+    # Same steps as upstream `Checks`.
+    name: Checks (upstream mirror)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      AGENTOS_SKIP_NATIVE_META_BUILD: '1'
+      AGENTOS_CI_CODE_ONLY_BUILD: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+        with:
+          components: rustfmt
+      - run: node --version && pnpm --version && rustc --version && cargo fmt --version && cat /etc/os-release | head -4
+      - run: pnpm install --frozen-lockfile
+      - run: node --test software/git/scripts/stage-templates.test.mjs
+      - run: npx turbo build --only --concurrency=4
+      - run: pnpm --dir scripts/publish run check-types
+      - run: pnpm --dir scripts/publish test
+      - run: python3 -B -m unittest discover -s scripts/ci/v8
+      - run: node --test scripts/check-rust-package-metadata.test.mjs
+      - run: node scripts/check-rust-package-metadata.mjs
+      - run: node --test scripts/check-agentos-client-protocol-compat.test.mjs
+      - run: node scripts/check-agentos-client-protocol-compat.mjs
+      - run: node --test scripts/verify-fixed-versions.test.mjs
+      - run: node scripts/verify-fixed-versions.mjs
+      - run: node --test scripts/ci-selection.test.mjs
+      - run: node --test scripts/check-layout.test.mjs
+      - run: node --test scripts/toolchain-sysroot-order.test.mjs
+      - run: node --test scripts/xfstests-helper-order.test.mjs
+      - run: node scripts/check-layout.mjs
+      - run: node scripts/check-rustfmt.mjs
+      - run: node scripts/verify-check-types.mjs
+      - run: pnpm check-types
+      - name: Run fast package unit tests
+        run: |
+          pnpm --parallel --aggregate-output \
+            --filter '@rivet-dev/agentos-build-tools' \
+            --filter '@rivet-dev/agentos-benchmarks' \
+            --filter '@rivet-dev/agentos-toolchain' \
+            --filter '@rivet-dev/agentos-sidecar' \
+            test
+      - run: pnpm exec biome check .
+
+  js-dist:
+    # Same build and pack as upstream `Checks`, split out so an unrelated check
+    # failure cannot block the runtime comparison.
+    name: JS dist (upstream mirror)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AGENTOS_SKIP_NATIVE_META_BUILD: '1'
+      AGENTOS_CI_CODE_ONLY_BUILD: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - run: pnpm install --frozen-lockfile
+      - run: npx turbo build --only --concurrency=4
+      - name: Pack JavaScript build outputs
+        run: |
+          tar \
+            --exclude='software/*/dist/package' \
+            --exclude='software/*/dist/package.tar' \
+            --exclude='software/*/dist/package.aospkg' \
+            -czf "$RUNNER_TEMP/agentos-js-dist.tar.gz" \
+            packages/*/dist software/*/dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: js-dist
+          path: ${{ runner.temp }}/agentos-js-dist.tar.gz
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  clippy:
+    # Same command as upstream `Rust Clippy`.
+    name: Rust Clippy (upstream mirror)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - name: Install reviewed V8 archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/v8/engine.py install x86_64-unknown-linux-gnu "$RUNNER_TEMP/agentos-v8" --allow-actions --cargo-config "$GITHUB_WORKSPACE/.cargo/config.toml" --github-env "$GITHUB_ENV"
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+        with:
+          components: clippy
+      - name: Install V8 bridge build dependencies
+        run: pnpm install --frozen-lockfile --filter '@rivet-dev/agentos-build-tools...'
+      - run: cargo clippy --version
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  rust:
+    name: Rust (patched vs baseline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - name: Install reviewed V8 archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/v8/engine.py install x86_64-unknown-linux-gnu "$RUNNER_TEMP/agentos-v8" --allow-actions --cargo-config "$GITHUB_WORKSPACE/.cargo/config.toml" --github-env "$GITHUB_ENV"
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+        with:
+          components: rustfmt
+      - name: Install V8 bridge build dependencies
+        run: pnpm install --frozen-lockfile --filter '@rivet-dev/agentos-build-tools...'
+      - name: Record environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs" "$RUNNER_TEMP/bins"
+          { cat /etc/os-release | head -4; uname -a; nproc; free -g | head -2; node --version; pnpm --version; rustc --version; cargo --version; git rev-parse HEAD; } | tee "$RUNNER_TEMP/logs/rust-environment.txt"
+      - name: Build patched sidecar
+        run: |
+          cargo build -p agentos-sidecar
+          cp target/debug/agentos-sidecar "$RUNNER_TEMP/bins/agentos-sidecar-patched"
+      - name: "Patched: executor-v8-runtime lib tests (no workarounds)"
+        id: lib_patched
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p agentos-executor-v8-runtime --lib -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/logs/rust-lib-patched.log"
+      - name: "Patched: new Rust regression test passed"
+        shell: bash
+        run: grep -E '^test javascript::tests::kernel_timer_arm_errors_are_encoded_dispatch_errors \.\.\. ok$' "$RUNNER_TEMP/logs/rust-lib-patched.log"
+      - name: "Patched: timer refresh conformance (guest vs host Node)"
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p agentos-vm --features runtime,node-v8 --test builtin_conformance timer -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/logs/conformance-timer-patched.log"
+      - name: "Patched: upstream PR CI architecture guards"
+        id: arch_patched
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p agentos-vm --test architecture_guards -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/logs/architecture-guards-patched.log"
+      - name: "Patched: upstream PR CI sidecar tests"
+        id: sidecar_patched
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p agentos-sidecar -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/logs/sidecar-tests-patched.log"
+      - name: Switch to baseline (upstream kernelTimerArm, tests kept)
+        run: bash .validation/make-baseline.sh
+      - name: "Baseline: new Rust regression test must fail for the expected reason"
+        shell: bash
+        run: |
+          if cargo test -p agentos-executor-v8-runtime --lib kernel_timer_arm_errors_are_encoded_dispatch_errors -- --test-threads=1 > "$RUNNER_TEMP/logs/rust-new-test-baseline.log" 2>&1; then
+            echo "::error::regression test unexpectedly passed on baseline"; cat "$RUNNER_TEMP/logs/rust-new-test-baseline.log"; exit 1
+          fi
+          cat "$RUNNER_TEMP/logs/rust-new-test-baseline.log" | tail -20
+          grep -q 'kernelTimerArm errors must be encoded as a string' "$RUNNER_TEMP/logs/rust-new-test-baseline.log"
+      - name: Build baseline sidecar
+        run: |
+          cargo build -p agentos-sidecar
+          cp target/debug/agentos-sidecar "$RUNNER_TEMP/bins/agentos-sidecar-baseline"
+          git checkout -- crates/executor-v8-runtime/src/javascript.rs
+          git status --short
+          ls -la "$RUNNER_TEMP/bins"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sidecars
+          path: ${{ runner.temp }}/bins
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: rust-logs
+          path: ${{ runner.temp }}/logs
+          retention-days: 30
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Rust job"
+            echo "- executor-v8-runtime lib (patched, no workarounds): ${{ steps.lib_patched.outcome }} — $(grep -E '^test result' "$RUNNER_TEMP/logs/rust-lib-patched.log" | tail -1)"
+            echo "- architecture_guards (patched): ${{ steps.arch_patched.outcome }}"
+            echo "- agentos-sidecar tests (patched): ${{ steps.sidecar_patched.outcome }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Fail if the full lib suite failed
+        if: steps.lib_patched.outcome != 'success'
+        run: |
+          grep -E '^test result|^failures:|^    [a-z_:]+$' "$RUNNER_TEMP/logs/rust-lib-patched.log" || true
+          exit 1
+
+  runtime:
+    name: Core runtime (patched vs baseline)
+    needs: [js-dist, rust]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      AGENTOS_SKIP_NATIVE_META_BUILD: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile --filter '@rivet-dev/agentos...' --filter 'secure-exec...' --filter '@rivet-dev/agentos-toolchain...'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: js-dist
+          path: ci-artifacts/js
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sidecars
+          path: ci-artifacts/sidecars
+      - name: Restore runtime inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf ci-artifacts/js/agentos-js-dist.tar.gz
+          chmod +x ci-artifacts/sidecars/*
+          # Upstream's WASM job builds the default software; this run substitutes
+          # the .aospkg files published by upstream for this exact commit.
+          npm pack "$PREVIEW_PKG" --pack-destination "$RUNNER_TEMP" > "$RUNNER_TEMP/pack.txt"
+          mkdir -p "$RUNNER_TEMP/preview" && tar -xzf "$RUNNER_TEMP/$(tail -1 "$RUNNER_TEMP/pack.txt")" -C "$RUNNER_TEMP/preview"
+          src="$RUNNER_TEMP/preview/package/dist/default-software"
+          diff <(node -e 'console.log(JSON.stringify(require("./software/default-software.json")))') <(node -e "console.log(JSON.stringify(require('$src/default-software.json')))")
+          for name in $(node -e 'for (const n of require("./software/default-software.json")) console.log(n)'); do
+            mkdir -p "software/$name/dist"
+            cp "$src/$name.aospkg" "software/$name/dist/package.aospkg"
+          done
+          node packages/core/scripts/stage-default-software.mjs
+          mkdir -p "$RUNNER_TEMP/logs"
+          { cat /etc/os-release | head -4; nproc; node --version; pnpm --version; } | tee "$RUNNER_TEMP/logs/runtime-environment.txt"
+      - name: "Patched: timer suites"
+        working-directory: packages/core
+        shell: bash
+        env:
+          AGENTOS_SIDECAR_BIN: ${{ github.workspace }}/ci-artifacts/sidecars/agentos-sidecar-patched
+        run: |
+          set -o pipefail
+          pnpm exec vitest run tests/node-timer-retirement.native.test.ts tests/node-timer-context-retirement.native.test.ts tests/canonical-timers.test.ts --reporter=verbose 2>&1 | tee "$RUNNER_TEMP/logs/timer-suites-patched.log"
+      - name: "Regression e2e test x20 on patched and baseline"
+        working-directory: packages/core
+        shell: bash
+        run: |
+          set -uo pipefail
+          for bin in patched baseline; do
+            pass=0; syntax=0; other=0
+            for i in $(seq 1 20); do
+              out=$(AGENTOS_SIDECAR_BIN="$GITHUB_WORKSPACE/ci-artifacts/sidecars/agentos-sidecar-$bin" pnpm exec vitest run tests/node-timer-retirement.native.test.ts -t "native expiry" 2>&1)
+              if grep -q 'Tests  1 passed' <<<"$out"; then pass=$((pass+1));
+              elif grep -q '"\[object Object\]" is not valid JSON' <<<"$out"; then syntax=$((syntax+1));
+              else other=$((other+1)); echo "$out" > "$RUNNER_TEMP/logs/e2e-unexpected-$bin-$i.log"; fi
+              [ "$i" = 1 ] && echo "$out" > "$RUNNER_TEMP/logs/e2e-first-run-$bin.log"
+            done
+            echo "$bin: passed=$pass failed_with_SyntaxError=$syntax other=$other" | tee -a "$RUNNER_TEMP/logs/e2e-repeat.txt"
+          done
+          grep -qx 'patched: passed=20 failed_with_SyntaxError=0 other=0' "$RUNNER_TEMP/logs/e2e-repeat.txt"
+          grep -qx 'baseline: passed=0 failed_with_SyntaxError=20 other=0' "$RUNNER_TEMP/logs/e2e-repeat.txt"
+      - name: "Original issue reproduction on patched and baseline"
+        shell: bash
+        run: |
+          set -uo pipefail
+          for bin in patched baseline; do
+            AGENTOS_SIDECAR_BIN="$GITHUB_WORKSPACE/ci-artifacts/sidecars/agentos-sidecar-$bin" timeout 300 node .validation/repro-2197.mjs 2>&1 \
+              | grep -vE 'level=(info|debug)' > "$RUNNER_TEMP/logs/repro-$bin.log" || true
+            echo "===== $bin"; grep -E '^---|refresh:|callback ran|fetch:' "$RUNNER_TEMP/logs/repro-$bin.log"
+          done
+          grep -q '^refresh: ok$' "$RUNNER_TEMP/logs/repro-patched.log"
+          grep -q '^fetch: ok, 81920 bytes$' "$RUNNER_TEMP/logs/repro-patched.log"
+          grep -q 'refresh: threw SyntaxError: "\[object Object\]" is not valid JSON' "$RUNNER_TEMP/logs/repro-baseline.log"
+          grep -q 'fetch: TypeError: terminated (cause: SyntaxError' "$RUNNER_TEMP/logs/repro-baseline.log"
+      - name: "Core PR suite (test:pr) on patched and baseline"
+        working-directory: packages/core
+        shell: bash
+        run: |
+          set -uo pipefail
+          for bin in patched baseline; do
+            AGENTOS_SIDECAR_BIN="$GITHUB_WORKSPACE/ci-artifacts/sidecars/agentos-sidecar-$bin" pnpm test:pr > "$RUNNER_TEMP/logs/test-pr-$bin.log" 2>&1
+            echo "$bin exit=$?" | tee -a "$RUNNER_TEMP/logs/test-pr-exit.txt"
+            grep -E '^ (FAIL|×) ' "$RUNNER_TEMP/logs/test-pr-$bin.log" | sed -E 's/ [0-9]+ms$//' | sort -u > "$RUNNER_TEMP/logs/test-pr-failures-$bin.txt" || true
+            echo "== $bin"; grep -E '^# (pass|fail)|Test Files|Tests  ' "$RUNNER_TEMP/logs/test-pr-$bin.log" || true
+            cat "$RUNNER_TEMP/logs/test-pr-failures-$bin.txt"
+          done
+          new=$(comm -23 "$RUNNER_TEMP/logs/test-pr-failures-patched.txt" "$RUNNER_TEMP/logs/test-pr-failures-baseline.txt")
+          if [ -n "$new" ]; then echo "::error::failures only on patched:"; echo "$new"; exit 1; fi
+          echo "No test:pr failure is unique to the patched sidecar."
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: runtime-logs
+          path: ${{ runner.temp }}/logs
+          retention-days: 30
